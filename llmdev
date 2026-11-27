@@ -1,0 +1,875 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IMAGE_NAME="llmdev"
+IMAGE_TAG="latest"
+# readlink -f resolves a symlink to the real launcher, so one reached
+# through a symlink still finds the Dockerfile, .env and VERSION.
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+NO_CACHE=false
+AGENT_VAR=()
+BUILD_ARGS=()
+
+# Known BUILD_* keys understood by the Dockerfile. Anything else in .env is
+# reported as a likely typo and dropped (avoids silently shipping a feature
+# the user thought they had disabled).
+KNOWN_BUILD_KEYS=(
+  BUILD_CHROMIUM BUILD_QEMU BUILD_LIBVIRT BUILD_PHP BUILD_GO BUILD_PYTHON BUILD_DBS
+  BUILD_NODE_EXTRAS BUILD_DOCKER_CLI BUILD_HUGO BUILD_JIRA_CLI
+  BUILD_GITEA_MCP BUILD_IMAGEMAGICK BUILD_NET_TOOLS BUILD_BUILD_TOOLS BUILD_PI
+  BUILD_X11 BUILD_GH
+)
+
+is_known_build_key() {
+  local k
+  for k in "${KNOWN_BUILD_KEYS[@]}"; do
+    [ "${k}" = "$1" ] && return 0
+  done
+  return 1
+}
+
+# Version ARGs the Dockerfile accepts, LLMDEV_VERSION included. A value in
+# .env is passed as a --build-arg. An empty one is dropped, so the Dockerfile
+# default applies and the build resolves the latest release.
+# LLMDEV_VERSION is the exception. It stays listed for check_known_keys, and
+# the VERSION file is its only source.
+KNOWN_VERSION_KEYS=(
+  LLMDEV_VERSION NODE_VERSION GO_VERSION BUN_VERSION TYPESCRIPT_VERSION PNPM_VERSION
+  PI_VERSION HUGO_VERSION JIRA_VERSION GITEA_MCP_VERSION QEMU_VERSION DOCKER_VERSION
+  LIBNBD_VERSION GOPLS_VERSION GOLANGCI_LINT_VERSION GOSEC_VERSION
+)
+
+is_known_version_key() {
+  local k
+  for k in "${KNOWN_VERSION_KEYS[@]}"; do
+    [ "${k}" = "$1" ] && return 0
+  done
+  return 1
+}
+
+# Non-version ARGs the Dockerfile declares. Only BASE_IMAGE is settable from
+# .env. The launcher derives USER_UID and USER_GID from id, so a .env line
+# for either is ignored.
+KNOWN_OTHER_ARGS=(BASE_IMAGE USER_UID USER_GID)
+
+is_known_other_arg() {
+  local k
+  for k in "${KNOWN_OTHER_ARGS[@]}"; do
+    [ "${k}" = "$1" ] && return 0
+  done
+  return 1
+}
+
+# True when $1 is a key the build takes from .env, a gate, a version pin or
+# the base image.
+is_build_arg_key() {
+  is_known_build_key "$1" || is_known_version_key "$1" || [ "${1}" = "BASE_IMAGE" ]
+}
+
+# Die when the Dockerfile's BUILD_*, *_VERSION and KNOWN_OTHER_ARGS ARGs and
+# the three key arrays above disagree. A new ARG with no array entry means its
+# .env key is dropped, and a stale entry is passed for an ARG that no longer
+# exists.
+check_known_keys() {
+  local dockerfile="${SCRIPT_DIR}/Dockerfile"
+  [ -f "${dockerfile}" ] || die "no Dockerfile at ${dockerfile}"
+  local entry key other_alts
+  local -a file_keys=() drift=()
+  printf -v other_alts '%s|' "${KNOWN_OTHER_ARGS[@]}"
+  # The trailing = is optional, since ARG LLMDEV_VERSION carries no default.
+  while IFS= read -r entry; do
+    key="${entry#ARG }"
+    file_keys+=("${key%=}")
+  done < <(grep -oE "^ARG (BUILD_[A-Z0-9_]+|[A-Z0-9_]+_VERSION|${other_alts%|})(=|$)" "${dockerfile}")
+  local file_list=" ${file_keys[*]} "
+  for key in "${file_keys[@]}"; do
+    is_build_arg_key "${key}" || is_known_other_arg "${key}" \
+      || drift+=("Dockerfile ARG ${key} has no entry in KNOWN_BUILD_KEYS, KNOWN_VERSION_KEYS or KNOWN_OTHER_ARGS")
+  done
+  for key in "${KNOWN_BUILD_KEYS[@]}" "${KNOWN_VERSION_KEYS[@]}" "${KNOWN_OTHER_ARGS[@]}"; do
+    case "${file_list}" in
+      *" ${key} "*) ;;
+      *) drift+=("${key} is listed in the launcher but has no ARG in the Dockerfile") ;;
+    esac
+  done
+  if [ "${#drift[@]}" -gt 0 ]; then
+    printf 'llmdev: %s and the launcher build keys disagree:\n' "${dockerfile}" >&2
+    printf '  %s\n' "${drift[@]}" >&2
+    exit 1
+  fi
+}
+
+# Read ${SCRIPT_DIR}/.env when present and print one KEY=VALUE line for every
+# known BUILD_* gate, *_VERSION pin and BASE_IMAGE with a non-empty value.
+# Surrounding quotes, single or double, are stripped so values like
+# BUILD_PI="false" behave identically to BUILD_PI=false. An empty value is
+# dropped, so the Dockerfile default applies. Unknown keys are printed too.
+# Each caller reports them in its own wording. Missing file means no output,
+# which is "build everything", since the Dockerfile ARGs default to true.
+iter_build_env() {
+  local env_file="${SCRIPT_DIR}/.env"
+  [ -f "${env_file}" ] || return 0
+  local key value
+  while IFS='=' read -r key value; do
+    key="${key//[[:space:]]/}"
+    value="${value//[[:space:]]/}"
+    case "${key}" in
+      ''|'#'*) continue ;;
+    esac
+    # strip one matching surrounding quote pair (handles KEY="v" / KEY='v')
+    case "${value}" in
+      \"*\") value="${value:1:${#value}-2}" ;;
+      \'*\') value="${value:1:${#value}-2}" ;;
+    esac
+    if is_build_arg_key "${key}"; then
+      [ -n "${value}" ] || continue
+    fi
+    printf '%s=%s\n' "${key}" "${value}"
+  done < "${env_file}"
+}
+
+# Collect iter_build_env output as --build-arg pairs in BUILD_ARGS.
+load_build_env() {
+  BUILD_ARGS=()
+  local entry key
+  while IFS= read -r entry; do
+    key="${entry%%=*}"
+    if is_build_arg_key "${key}"; then
+      # The VERSION file is the only source of LLMDEV_VERSION. build appends it.
+      [ "${key}" != "LLMDEV_VERSION" ] || continue
+      BUILD_ARGS+=(--build-arg "${entry}")
+    else
+      warn "unknown build key '${key}' in .env (typo? ignored)"
+    fi
+  done < <(iter_build_env)
+}
+
+# True when the image tag exists locally.
+image_exists() {
+  [ "$(docker images -q "${IMAGE_NAME}:${IMAGE_TAG}" 2>/dev/null)" != "" ]
+}
+
+# Print the launcher version, the image's own version and its build date.
+#
+# The image carries /VERSION from the same file, so a mismatch means it was
+# built from a different tree and needs a rebuild.
+version_cmd() {
+  echo "llmdev ${LLMDEV_VERSION}"
+  if image_exists; then
+    local created image_version
+    created="$(docker inspect --format='{{.Created}}' "${IMAGE_NAME}:${IMAGE_TAG}" 2>/dev/null || echo "unknown")"
+    image_version="$(docker run --rm --entrypoint cat "${IMAGE_NAME}:${IMAGE_TAG}" /VERSION 2>/dev/null || echo "unknown")"
+    echo "image version ${image_version}"
+    echo "image: ${IMAGE_NAME}:${IMAGE_TAG} (built ${created})"
+    if [ "${image_version}" != "${LLMDEV_VERSION}" ]; then
+      warn "the image is stale relative to this tree, image ${image_version} against ${LLMDEV_VERSION}. Rebuild with ./llmdev --rebuild."
+    fi
+  else
+    echo "image: ${IMAGE_NAME}:${IMAGE_TAG} (not built)"
+  fi
+}
+# Print version, project config, build flags, and installed tool versions.
+info_cmd() {
+  version_cmd
+  echo ""
+
+  # Project config from .llmdev in current dir.
+  local config_file
+  config_file="$(pwd)/.llmdev"
+  echo "project config: ${config_file}"
+  if [ -f "${config_file}" ]; then
+    while IFS= read -r line; do
+      # skip blank lines and comments
+      case "${line}" in
+        ''|'#'*) continue ;;
+      esac
+      echo "  ${line}"
+    done < "${config_file}"
+  else
+    echo "  (none)"
+  fi
+  echo ""
+
+  # Build flags from .env in the script dir.
+  local env_file="${SCRIPT_DIR}/.env"
+  echo "build flags: ${env_file}"
+  if [ -f "${env_file}" ]; then
+    local entry key
+    local has_build=false
+    while IFS= read -r entry; do
+      key="${entry%%=*}"
+      if is_build_arg_key "${key}"; then
+        has_build=true
+        echo "  ${entry}"
+      else
+        echo "  [warning] ${entry} (unknown key, ignored by build)" >&2
+      fi
+    done < <(iter_build_env)
+    if [ "${has_build}" = "false" ]; then
+      echo "  (no BUILD_* keys)"
+    fi
+  else
+    echo "  (none — defaults to all features enabled)"
+  fi
+  echo ""
+
+  # Installed tool versions from the image.
+  echo "installed tools:"
+  if image_exists; then
+    docker run --rm --entrypoint /etc/llmdev-versions.sh "${IMAGE_NAME}:${IMAGE_TAG}" || echo "  (could not read tool manifest)"
+  else
+    echo "  (image not built — run ./llmdev --rebuild first)"
+  fi
+}
+# Print a launcher-prefixed error and exit non-zero.
+die() {
+  echo "llmdev: $*" >&2
+  exit 1
+}
+
+# Print a launcher-prefixed warning and carry on.
+warn() {
+  echo "llmdev: warning: $*" >&2
+}
+
+# The version lives in the VERSION file beside this script, and the Dockerfile
+# bakes that file into the image. One copy means the launcher and the image
+# can't disagree.
+LLMDEV_VERSION="$(cat "${SCRIPT_DIR}/VERSION" 2>/dev/null || true)"
+[ -n "${LLMDEV_VERSION}" ] || die "VERSION file is missing or empty at ${SCRIPT_DIR}/VERSION"
+
+# Stop before a real build or run when the docker daemon is unreachable.
+require_docker() {
+  docker info >/dev/null 2>&1 || die "docker daemon not reachable"
+}
+
+build() {
+  # Drift between the Dockerfile ARGs and the key arrays fails here, before
+  # any .env key is read.
+  check_known_keys
+  local cache_flag=()
+  if [ "${NO_CACHE}" = "true" ]; then
+    cache_flag=(--no-cache)
+  fi
+  load_build_env
+  # USER_UID/USER_GID bake image ownership to the invoking user. Defaults to 1000.
+  BUILD_ARGS+=(--build-arg USER_UID="$(id -u)" --build-arg USER_GID="$(id -g)")
+  # LLMDEV_VERSION comes from the VERSION file alone. load_build_env drops a
+  # .env copy, so this is the only one docker sees.
+  BUILD_ARGS+=(--build-arg LLMDEV_VERSION="${LLMDEV_VERSION}")
+  # Surface what's being excluded so the user can confirm their .env took.
+  # BUILD_ARGS holds --build-arg and KEY=VALUE as separate elements.
+  local excluded=() arg key
+  for arg in "${BUILD_ARGS[@]}"; do
+    [[ "${arg}" == BUILD_* ]] || continue
+    [ "${arg#*=}" = "false" ] || continue
+    key="${arg%%=*}"
+    excluded+=("${key#BUILD_}")
+  done
+  if [ "${#excluded[@]}" -gt 0 ]; then
+    echo "llmdev: excluded from build: ${excluded[*]}"
+  fi
+  docker build "${cache_flag[@]}" "${BUILD_ARGS[@]}" -t "${IMAGE_NAME}:${IMAGE_TAG}" "${SCRIPT_DIR}"
+}
+
+writeconfig() {
+  local config_file
+  config_file="$(pwd)/.llmdev"
+  if [ -f "${config_file}" ]; then
+    echo "Config already exists at ${config_file}"
+    exit 0
+  fi
+  cat > "${config_file}" <<'EOF'
+gnupg=false
+gh=false
+jira=false
+ssh=false
+docker=false
+kvm=false
+fuse=false
+x11=false
+gpu=false
+env=false
+intelephense=false
+readonly=false
+dns=
+network=bridge
+mem=
+mounts=
+EOF
+  echo "Created ${config_file}"
+  exit 0
+}
+
+read_config() {
+  local project_dir="$1"
+  local config_file="${project_dir}/.llmdev"
+
+  FEATURE_GNUPG=false
+  FEATURE_GH=false
+  FEATURE_JIRA=false
+  FEATURE_SSH=false
+  FEATURE_DOCKER=false
+  FEATURE_KVM=false
+  FEATURE_FUSE=false
+  FEATURE_X11=false
+  FEATURE_GPU=""
+  FEATURE_ENV=false
+  FEATURE_INTELEPHENSE=false
+  FEATURE_READONLY=false
+  FEATURE_DNS=""
+  FEATURE_NETWORK=""
+  FEATURE_MEM=""
+  FEATURE_MOUNTS=()
+
+  if [ -f "${config_file}" ]; then
+    local key raw_value
+    while IFS='=' read -r key raw_value; do
+      key="$(printf '%s' "${key}" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]')"
+      case "${key}" in
+        GNUPG|GH|JIRA|SSH|DOCKER|KVM|FUSE|X11|ENV|INTELEPHENSE|READONLY)
+          # boolean-ish flags: normalize case + trim whitespace
+          raw_value="$(printf '%s' "${raw_value}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          case "${key}" in
+            GNUPG)        FEATURE_GNUPG="${raw_value}" ;;
+            GH)           FEATURE_GH="${raw_value}" ;;
+            JIRA)         FEATURE_JIRA="${raw_value}" ;;
+            SSH)          FEATURE_SSH="${raw_value}" ;;
+            DOCKER)       FEATURE_DOCKER="${raw_value}" ;;
+            KVM)          FEATURE_KVM="${raw_value}" ;;
+            FUSE)         FEATURE_FUSE="${raw_value}" ;;
+            X11)          FEATURE_X11="${raw_value}" ;;
+            ENV)          FEATURE_ENV="${raw_value}" ;;
+            INTELEPHENSE) FEATURE_INTELEPHENSE="${raw_value}" ;;
+            READONLY)     FEATURE_READONLY="${raw_value}" ;;
+          esac
+          ;;
+        GPU)
+          # may hold a device spec (e.g. 0, 0,1, device=GPU-uuid): preserve
+          # case (like DNS), just trim whitespace
+          FEATURE_GPU="$(printf '%s' "${raw_value}" | tr -d '[:space:]')"
+          ;;
+        DNS)
+          # preserve case: value may be a hostname or IP (just trim whitespace)
+          FEATURE_DNS="$(printf '%s' "${raw_value}" | tr -d '[:space:]')"
+          ;;
+        NETWORK)
+          # keyword: bridge|host (normalize to lowercase)
+          FEATURE_NETWORK="$(printf '%s' "${raw_value}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          ;;
+        MEM)
+          # memory limit (e.g. 2g, 512m); trim + lowercase the unit
+          FEATURE_MEM="$(printf '%s' "${raw_value}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          ;;
+        MOUNT|MOUNTS)
+          # Extra absolute host paths to bind-mount into the container at
+          # the same path. Comma-separated on one line; repeated mounts=
+          # lines append (never overwrite). Each entry may be suffixed
+          # ":ro" for read-only. e.g.
+          #   mounts=/srv/projects,/opt/secrets:ro
+          local mount_entry
+          while IFS= read -r mount_entry; do
+            # trim surrounding whitespace
+            mount_entry="${mount_entry#"${mount_entry%%[![:space:]]*}"}"
+            mount_entry="${mount_entry%"${mount_entry##*[![:space:]]}"}"
+            if [ -n "${mount_entry}" ]; then
+              FEATURE_MOUNTS+=("${mount_entry}")
+            fi
+          done < <(printf '%s\n' "${raw_value}" | tr ',' '\n')
+          ;;
+      esac
+    done < "${config_file}"
+  fi
+}
+
+get_docker_args() {
+  local project_dir="$1"
+  local uid="$2"
+  local gid="$3"
+
+  read_config "${project_dir}"
+
+  # fuse and docker together would hand the container host-root-level
+  # access twice over, so refuse the pair.
+  if [ "${FEATURE_FUSE}" = "true" ] && [ "${FEATURE_DOCKER}" = "true" ]; then
+    die "fuse=true and docker=true together give the container host-root-level access twice over. Pick one."
+  fi
+
+  local tty_flag=()
+  if [ -t 0 ]; then
+    tty_flag=(-it)
+  fi
+
+  # Runtime hardening. Toggle individually via env to bypass:
+  #   LLMDEV_NO_NEW_PRIVS=0  LLMDEV_CAP_DROP=0
+  # fuse=true skips no-new-privileges. Under that flag the kernel ignores
+  # the setuid bit on the fusermount3 helper. The fuse block below adds
+  # SYS_ADMIN back, and the helper needs both to mount.
+  local hardening=()
+  if [ "${LLMDEV_NO_NEW_PRIVS:-1}" = "1" ]; then
+    if [ "${FEATURE_FUSE}" != "true" ]; then
+      hardening+=(--security-opt=no-new-privileges)
+    fi
+  fi
+  if [ "${LLMDEV_CAP_DROP:-1}" = "1" ]; then
+    hardening+=(--cap-drop=ALL)
+  fi
+
+  # Read-only rootfs (opt-in). Immutable root filesystem; writes go to the
+  # explicit tmpfs mounts below plus the RW bind mounts under /home/user.
+  # Tools that obey $XDG_CACHE_HOME / GOCACHE / PIP_CACHE_DIR etc. already
+  # land their caches in ~/.local/cache (writable). QEMU snapshots,
+  # chromium tempfiles, and gpg-agent sockets land in /tmp (writable).
+  # Enable per-project via readonly=true in .llmdev, or per-invocation via
+  # LLMDEV_READONLY=1.
+  local readonly_flags=()
+  if [ "${FEATURE_READONLY}" = "true" ] || [ "${LLMDEV_READONLY:-0}" = "1" ]; then
+    readonly_flags=(
+      --read-only
+      --tmpfs "/tmp:rw,nosuid,nodev,size=1g,mode=1777"
+      --tmpfs "/var/tmp:rw,nosuid,nodev,size=512m,mode=1777"
+      --tmpfs "/run:rw,nosuid,nodev,mode=755"
+    )
+    echo "llmdev: read-only rootfs enabled." >&2
+  fi
+
+  local gitconfig_mount=()
+  if [ -f "${HOME}/.gitconfig" ]; then
+    gitconfig_mount=(-v "${HOME}/.gitconfig:/home/user/.gitconfig:ro")
+  fi
+
+  local gnupg_mount=()
+  if [ "${FEATURE_GNUPG}" = "true" ] && [ -d "${HOME}/.gnupg" ]; then
+    gnupg_mount=(-v "${HOME}/.gnupg:/home/user/.gnupg-ro:ro")
+  fi
+
+  # gh=true mounts ~/.config/gh read-only, and gh reads its token from
+  # there. The token never goes on the command line, where ps shows it.
+  local gh_mount=()
+  if [ "${FEATURE_GH}" = "true" ]; then
+    if [ -d "${HOME}/.config/gh" ]; then
+      gh_mount=(-v "${HOME}/.config/gh:/home/user/.config/gh:ro")
+    fi
+  fi
+
+  local jira_mount=()
+  if [ "${FEATURE_JIRA}" = "true" ]; then
+    if [ -d "${HOME}/.config/.jira" ]; then
+      jira_mount+=(-v "${HOME}/.config/.jira:/home/user/.config/.jira:ro")
+    fi
+    if [ -f "${HOME}/.netrc" ]; then
+      jira_mount+=(-v "${HOME}/.netrc:/home/user/.netrc:ro")
+    fi
+  fi
+
+  local ssh_mount=()
+  if [ "${FEATURE_SSH}" = "true" ] && [ -d "${HOME}/.ssh" ]; then
+    ssh_mount=(-v "${HOME}/.ssh:/home/user/.ssh:ro")
+  fi
+
+  local intelephense_mount=()
+  if [ "${FEATURE_INTELEPHENSE}" = "true" ] && [ -d "${HOME}/intelephense" ]; then
+    intelephense_mount=(-v "${HOME}/intelephense:/home/user/intelephense:ro")
+  fi
+
+  local docker_mount=()
+  local docker_group=()
+  if [ "${FEATURE_DOCKER}" = "true" ] && [ -S /var/run/docker.sock ]; then
+    docker_mount=(-v /var/run/docker.sock:/var/run/docker.sock)
+    local docker_gid
+    docker_gid="$(stat -c '%g' /var/run/docker.sock)"
+    docker_group=(--group-add "${docker_gid}")
+  fi
+
+  local kvm_device=()
+  local kvm_group=()
+  if [ "${FEATURE_KVM}" = "true" ] && [ -e /dev/kvm ]; then
+    kvm_device=(--device=/dev/kvm)
+    local kvm_gid
+    kvm_gid="$(stat -c '%g' /dev/kvm)"
+    kvm_group=(--group-add "${kvm_gid}")
+  fi
+
+  # --cap-drop=ALL empties the bounding set, so the setuid helper has no
+  # SYS_ADMIN to mount with. fuse=true adds that one capability back.
+  local fuse_caps=()
+  if [ "${FEATURE_FUSE}" = "true" ]; then
+    fuse_caps=(--cap-add=SYS_ADMIN)
+    echo "llmdev: fuse=true adds SYS_ADMIN and relaxes no-new-privileges so FUSE mounts work. That is a wide permission, close to host root." >&2
+  fi
+
+  local fuse_device=()
+  local fuse_group=()
+  if [ "${FEATURE_FUSE}" = "true" ] && [ -e /dev/fuse ]; then
+    fuse_device=(--device=/dev/fuse)
+    if [ "$(stat -c '%a' /dev/fuse)" != "666" ]; then
+      fuse_group=(--group-add "$(stat -c '%g' /dev/fuse)")
+    fi
+  else
+    if [ "${FEATURE_FUSE}" = "true" ]; then
+      warn "fuse=true requested but /dev/fuse is missing on the host; skipping."
+    fi
+  fi
+
+  # X11 clipboard, opt-in. pi image paste shells out to xclip, which needs
+  # the X socket plus DISPLAY. The socket name carries the display number,
+  # so LLMDEV_DISPLAY=:N overrides the default :0. No socket means no
+  # mount and no DISPLAY. The launcher never probes the X server. If it
+  # refuses the connection, fix it on the host: xhost +si:localuser:$(whoami)
+  local x11_mount=()
+  local x11_env=()
+  if [ "${FEATURE_X11}" = "true" ]; then
+    local x11_display="${LLMDEV_DISPLAY:-:0}"
+    local x11_socket="/tmp/.X11-unix/X${x11_display#:}"
+    if [ -S "${x11_socket}" ]; then
+      x11_mount=(-v /tmp/.X11-unix:/tmp/.X11-unix)
+      # pi tries wl-paste first whenever WAYLAND_DISPLAY is set or
+      # XDG_SESSION_TYPE is wayland, so both are pinned to force xclip.
+      x11_env=(-e "DISPLAY=${x11_display}" -e WAYLAND_DISPLAY= -e XDG_SESSION_TYPE=x11)
+    else
+      warn "x11=true requested but no X socket found for display ${x11_display}; skipping."
+    fi
+  fi
+
+  # NVIDIA GPU passthrough (opt-in). gpu=true passes all GPUs; any other
+  # non-empty value is the raw --gpus spec (e.g. 0, 0,1, device=GPU-uuid).
+  # Requires the nvidia runtime on the host (nvidia-container-toolkit).
+  # NVIDIA_DRIVER_CAPABILITIES defaults to "all" on purpose: the --gpus
+  # default (utility,compute) omits the graphics/video libs, which makes
+  # Chromium WebGL fall back to software rendering, while "all" also keeps
+  # nvidia-smi working. Narrow per-invocation via LLMDEV_GPU_CAPS.
+  # --shm-size=2g: GPU game/WebGL workloads blow past the 64MB default /dev/shm.
+  local gpu_flags=()
+  if [ -n "${FEATURE_GPU}" ] && [ "${FEATURE_GPU,,}" != "false" ]; then
+    if docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -qw nvidia; then
+      local gpu_spec="all"
+      [ "${FEATURE_GPU,,}" != "true" ] && gpu_spec="${FEATURE_GPU}"
+      gpu_flags=(--gpus "${gpu_spec}" -e "NVIDIA_DRIVER_CAPABILITIES=${LLMDEV_GPU_CAPS:-all}" --shm-size=2g)
+      echo "llmdev: GPU passthrough enabled (--gpus ${gpu_spec})." >&2
+    else
+      warn "gpu=${FEATURE_GPU} requested but the nvidia runtime is not configured on the host; skipping."
+      warn "install nvidia-container-toolkit, then: sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker"
+    fi
+  fi
+
+  local env_mounts=()
+  if [ "${FEATURE_ENV}" != "true" ]; then
+    local placeholder="${SCRIPT_DIR}/env-placeholder"
+    for envfile in "${project_dir}/.env" "${project_dir}/.env.local" "${project_dir}/.env.production"; do
+      if [ -f "${envfile}" ]; then
+        env_mounts+=(-v "${placeholder}:${envfile}:ro")
+      fi
+    done
+  fi
+
+  # Extra user bind-mounts from .llmdev (mounts=/abs/path[,...]). Each
+  # absolute host path is mounted at the identical path inside the
+  # container so host/container paths line up. An optional ":ro" suffix
+  # per entry mounts read-only. Non-absolute or non-existent paths are
+  # warned and skipped (avoids docker silently creating empty dirs).
+  local extra_mounts=()
+  local mount_entry host_path mount_flag
+  for mount_entry in "${FEATURE_MOUNTS[@]}"; do
+    mount_flag=""
+    host_path="${mount_entry}"
+    case "${mount_entry}" in
+      *:ro) host_path="${mount_entry%:ro}"; mount_flag=":ro" ;;
+      *:rw) host_path="${mount_entry%:rw}" ;;
+    esac
+    if [ "${host_path:0:1}" != "/" ]; then
+      warn "mount path '${host_path}' is not absolute; skipping."
+      continue
+    fi
+    if [ ! -e "${host_path}" ]; then
+      warn "mount path '${host_path}' does not exist; skipping."
+      continue
+    fi
+    extra_mounts+=(-v "${host_path}:${host_path}${mount_flag}")
+  done
+
+  # Networking: default to the isolated bridge network (not host). The
+  # container gets its own network namespace; host.docker.internal reaches
+  # host services (dev DBs, etc.) without sharing the net namespace.
+  # Override per-project via network=host in .llmdev, or per-invocation
+  # via LLMDEV_NETWORK=host.
+  local network_mode="${LLMDEV_NETWORK:-${FEATURE_NETWORK:-bridge}}"
+  network_mode="${network_mode,,}"  # normalize to lowercase (bash 4+)
+  local network_flag=()
+  local dns_flag=()
+  if [ "${network_mode}" = "host" ]; then
+    network_flag=(--network host)
+    echo "llmdev: using host networking." >&2
+  else
+    dns_flag=(--add-host=host.docker.internal:host-gateway)
+    if [ -n "${FEATURE_DNS}" ]; then
+      dns_flag+=(--dns "${FEATURE_DNS}")
+    fi
+  fi
+
+  # Memory limit (opt-in). Caps container RAM so a runaway/leaking process
+  # is OOM-killed instead of consuming the host. Value passes straight to
+  # docker --memory (e.g. 2g, 512m). Per-invocation override: LLMDEV_MEM=2g.
+  local mem_limit="${LLMDEV_MEM:-${FEATURE_MEM:-}}"
+  local mem_flag=()
+  if [ -n "${mem_limit}" ]; then
+    mem_flag=(--memory "${mem_limit}")
+  fi
+
+  DOCKER_ARGS=(
+    --rm
+    # --init reaps zombies and --pids-limit caps forks. pi spawns chromium and qemu.
+    --init
+    --pids-limit 4096
+    "${hardening[@]}"
+    "${readonly_flags[@]}"
+    "${tty_flag[@]}"
+    "${network_flag[@]}"
+    "${dns_flag[@]}"
+    "${mem_flag[@]}"
+    --user "${uid}:${gid}"
+    "${docker_group[@]}"
+    "${kvm_group[@]}"
+    "${fuse_group[@]}"
+    -e HOME="/home/user"
+    -e TERM
+    -e "GPG_TTY=/dev/tty"
+    -e GIT_CONFIG_COUNT=1
+    -e GIT_CONFIG_KEY_0="safe.directory"
+    -e GIT_CONFIG_VALUE_0="${project_dir}"
+    "${AGENT_VAR[@]}"
+    "${x11_env[@]}"
+    -e "NPM_CONFIG_PREFIX=/home/user/.local"
+    -v "${project_dir}:${project_dir}"
+    # Home root on the llmdev-home named volume so /home/user persists
+    # across rebuilds and restarts. Mounts resolve by path depth, not
+    # flag order. Image skeleton changes after first use do not
+    # propagate into an existing llmdev-home volume, same as llmdev-local.
+    # Names carry the invoking uid, so two accounts on one host never
+    # share a home.
+    -v "llmdev-home-${uid}:/home/user"
+    -v "llmdev-local-${uid}:/home/user/.local"
+    -v "llmdev-cache-${uid}:/home/user/.local/cache"
+    # rw on purpose. pi updates its own extensions and rewrites its config
+    # at runtime. Do not change this one to ro.
+    -v "${HOME}/.pi:/home/user/.pi"
+    "${gitconfig_mount[@]}"
+    "${gnupg_mount[@]}"
+    "${gh_mount[@]}"
+    "${jira_mount[@]}"
+    "${ssh_mount[@]}"
+    "${intelephense_mount[@]}"
+    "${docker_mount[@]}"
+    "${kvm_device[@]}"
+    "${fuse_device[@]}"
+    "${fuse_caps[@]}"
+    "${x11_mount[@]}"
+    "${gpu_flags[@]}"
+    "${env_mounts[@]}"
+    "${extra_mounts[@]}"
+    --workdir "${project_dir}"
+    "${IMAGE_NAME}:${IMAGE_TAG}"
+  )
+}
+
+# Volumes carried no uid before, so an existing home lives under the flat
+# names. Copy each one into its per-uid successor the first time that one
+# is missing. The old volume stays in place.
+migrate_volumes() {
+  local uid="$1" name target
+  for name in home local cache; do
+    if docker volume inspect "llmdev-${name}" >/dev/null 2>&1 &&
+      ! docker volume inspect "llmdev-${name}-${uid}" >/dev/null 2>&1; then
+      case "${name}" in
+        home)  target=/home/user ;;
+        local) target=/home/user/.local ;;
+        cache) target=/home/user/.local/cache ;;
+      esac
+      # The new volume mounts at its runtime path, not a bare /to. A fresh
+      # volume takes its owner from the image directory it lands on, and
+      # the skeleton pre-owns these for the invoking user.
+      docker run --rm \
+        -v "llmdev-${name}:/from" -v "llmdev-${name}-${uid}:${target}" \
+        --entrypoint sh "${IMAGE_NAME}:${IMAGE_TAG}" \
+        -c "cd /from && cp -a . ${target}/" \
+        || die "copy of llmdev-${name} to llmdev-${name}-${uid} failed. The old volume is intact. Run again to leave it as is, or remove llmdev-${name}-${uid} first to retry."
+      echo "llmdev: copied llmdev-${name} to llmdev-${name}-${uid}." >&2
+    fi
+  done
+}
+
+# Shared agent and shell sequence: home dir, project dir, uid and gid, the
+# docker args, the dry-run short circuit, volume migration, then the run.
+# AGENT_VAR is set before get_docker_args because it is spliced into
+# DOCKER_ARGS. Agent mode leaves it as the flags set it. A bare launch passes
+# none, so the entrypoint default applies, and --pi sets it to pi. shell mode
+# uses the entrypoint with LLMDEV_AGENT=shell rather than --entrypoint
+# /bin/bash so the gnupg/tmpfs setup runs identically to agent mode. shell
+# mode is launched with no extra args, so "$@" is empty there.
+launch() {
+  local mode="$1"
+  shift
+
+  mkdir -p "${HOME}/.pi"
+
+  local project_dir
+  project_dir="$(pwd)"
+
+  local uid gid
+  uid="$(id -u)"
+  gid="$(id -g)"
+
+  case "${mode}" in
+    shell) AGENT_VAR=(-e LLMDEV_AGENT=shell) ;;
+  esac
+
+  get_docker_args "${project_dir}" "${uid}" "${gid}"
+
+  if handle_dry_run; then
+    return 0
+  fi
+
+  migrate_volumes "${uid}"
+
+  docker run "${DOCKER_ARGS[@]}" "$@"
+}
+
+# Print the parsed config + docker run args without actually running.
+# Returns 0 (true) when dry-run was requested so callers can short-circuit.
+handle_dry_run() {
+  [ "${DRY_RUN:-false}" = "true" ] || return 1
+  echo "[dry-run] project: $(pwd)"
+  echo "[dry-run] config: ${project_dir:-$(pwd)}/.llmdev"
+  echo "[dry-run] features:"
+  echo "  gnupg=${FEATURE_GNUPG}  gh=${FEATURE_GH}  jira=${FEATURE_JIRA}  ssh=${FEATURE_SSH}"
+  echo "  docker=${FEATURE_DOCKER}  kvm=${FEATURE_KVM}  fuse=${FEATURE_FUSE}  x11=${FEATURE_X11}  gpu=${FEATURE_GPU:-false}  env=${FEATURE_ENV}  intelephense=${FEATURE_INTELEPHENSE}"
+  echo "  readonly=${FEATURE_READONLY}  network=${FEATURE_NETWORK:-bridge}  dns=${FEATURE_DNS:-none}  mem=${FEATURE_MEM:-none}"
+  echo "  mounts=${FEATURE_MOUNTS[*]:-}"
+  echo ""
+  echo "[dry-run] docker run args (one per line):"
+  printf '  %s\n' "${DOCKER_ARGS[@]}"
+  return 0
+}
+
+usage() {
+  echo "Usage: $(basename "$0") [OPTIONS]"
+  echo ""
+  echo "llmdev — containerized LLM agent dev sandbox."
+  echo ""
+  echo "Options:"
+  echo "  --rebuild       Rebuild the Docker image"
+  echo "  --no-cache      Rebuild without Docker cache (implies --rebuild)"
+  echo "  --shell         Drop into a bash shell in the container"
+  echo "  --pi            Launch pi (default; explicit form)"
+  echo "  --dry-run       Print the docker run command and exit (no container started)"
+  echo "  --writeconfig   Create a .llmdev config file in the current dir"
+  echo "  --version|-V    Show version and exit"
+  echo "  --info          Show version, config, build flags, and installed tools"
+  echo "  --help          Show this help"
+  echo ""
+  echo "Without options, runs pi in the current project directory."
+  echo ""
+  echo "Build-time feature gating: copy .env.example to .env and toggle"
+  echo "BUILD_* flags, then rebuild with --rebuild."
+  echo "Version pins go in the same .env as TOOL_VERSION=. An absent or"
+  echo "empty key takes the newest release on rebuild."
+  echo "Image ownership bakes to the invoking user via USER_UID/USER_GID on"
+  echo "rebuild. A different host account should rebuild before its first"
+  echo "run, and it then gets its own volumes, named with its uid."
+  echo ""
+  echo "fuse=true passes /dev/fuse for FUSE mounts like nbdfuse. It also"
+  echo "adds SYS_ADMIN and relaxes no-new-privileges so the mounts work."
+  echo "SYS_ADMIN is a wide permission, close to host root. Leave fuse off"
+  echo "on shared machines. fuse=true cannot be combined with docker=true,"
+  echo "so pick one."
+  echo ""
+  echo "x11=true passes the X socket for clipboard image paste in pi,"
+  echo "and needs an image built with BUILD_X11. If the X server"
+  echo "refuses the connection, run this on the host:"
+  echo "  xhost +si:localuser:$(whoami)"
+  echo "x11=true also lets container processes read the clipboard and"
+  echo "inject input into the X session. Leave it off on shared machines."
+  echo ""
+  echo "The home directory persists in the named volume 'llmdev-home-$(id -u)'"
+  echo "across rebuilds and restarts, covering toolchain build trees like"
+  echo "/home/user/opt and /home/user/work. The names carry the invoking"
+  echo "uid, so each account on a host gets its own."
+  echo ""
+  echo "Persistent user-installed tools (npm -g, pip --user): the named"
+  echo "volume 'llmdev-local-$(id -u)' is mounted at /home/user/.local. Update pi"
+  echo "without rebuilding:"
+  echo "  npm install -g @earendil-works/pi-coding-agent@latest"
+  echo "Reset with: docker volume rm llmdev-local-$(id -u)"
+  echo "Tool caches live in a separate named volume, 'llmdev-cache-$(id -u)'."
+  echo "Reset with: docker volume rm llmdev-cache-$(id -u)"
+}
+
+while [ "${#}" -gt 0 ]; do
+  case "$1" in
+    --rebuild)
+      REBUILD=true
+      shift
+      ;;
+    --no-cache)
+      NO_CACHE=true
+      REBUILD=true
+      shift
+      ;;
+    --shell)
+      MODE=shell
+      shift
+      ;;
+    --pi)
+      AGENT_VAR=(-e LLMDEV_AGENT=pi)
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=true
+      shift
+      ;;
+    --writeconfig)
+      writeconfig
+      ;;
+    --version|-V)
+      version_cmd
+      exit 0
+      ;;
+    --info)
+      info_cmd
+      exit 0
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+# Dry-run only prints args, so it needs neither the daemon nor the image.
+# Everything else checks the daemon first, then builds on request and makes
+# sure the image exists.
+if [ "${DRY_RUN:-false}" != "true" ]; then
+  require_docker
+  if [ "${REBUILD:-false}" = "true" ]; then
+    if [ "${NO_CACHE}" = "true" ]; then
+      echo "Rebuilding image... (no cache)"
+    else
+      echo "Rebuilding image..."
+    fi
+    build
+  fi
+
+  if ! image_exists; then
+    echo "Image not found, building..."
+    build
+  fi
+fi
+
+mkdir -p "${HOME}/.pi"
+
+case "${MODE:-run}" in
+  shell) launch shell ;;
+  *)     launch pi "$@" ;;
+esac

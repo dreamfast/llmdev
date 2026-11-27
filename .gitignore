@@ -1,0 +1,10 @@
+# Local build configuration (copied from .env.example, edited per machine).
+# Should never be committed — may contain feature toggles specific to a host.
+.env
+
+# Per-host runtime and build config. .llmdev is this machine's feature set
+# and .env.* holds local build toggles. The example template stays tracked.
+.llmdev
+.env.*
+!.env.example
+.pi/

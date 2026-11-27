@@ -1,0 +1,5 @@
+*
+!Dockerfile
+!entrypoint.sh
+!llmdev-versions.sh
+!VERSION
