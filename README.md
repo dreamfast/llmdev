@@ -32,6 +32,22 @@ The first build takes a while and downloads a lot. QEMU, chromium, five PHP vers
 | `./llmdev --version` | Shows the launcher version from the `VERSION` file, the image's own version and its build date. Warns when the image is stale against the tree. |
 | `./llmdev --help` | Shows the full help text. |
 
+## Running pi from anywhere
+
+1. Add one line to `~/.bashrc`:
+
+   ```bash
+   alias pi='/home/maxx/scripts/opencode-docker/llmdev --pi'
+   ```
+
+2. Run `source ~/.bashrc`, or open a new shell.
+
+`pi` now starts pi in the current directory from anywhere, using that project's `.llmdev`.
+
+- Launcher flags go before pi's own arguments. `pi --shell` gives a bash shell in the sandbox and `pi --dry-run` prints the docker command.
+- Anything the launcher doesn't recognise is passed through to pi inside the container.
+- The `--pi` is deliberate. It keeps the alias from shadowing a `pi` installed on the host, and inside the container `pi` on `PATH` is still the real binary. The alias only affects the host shell.
+
 ## Keeping tools current
 
 A tool with no pin resolves to its newest release whenever its build step runs.
